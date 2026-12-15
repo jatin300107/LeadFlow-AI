@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+python-multipart
+twilio
+supabase
+anthropic
+google-genai
+python-dotenv
+pytest
