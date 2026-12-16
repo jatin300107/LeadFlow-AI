@@ -10,6 +10,7 @@ import time
 
 from app.bot import SYSTEM_PROMPT, build_user_prompt
 from app.config import get_settings
+from app.crm import Lead
 from app.exceptions import LLMError
 from app.providers import LLMProvider, build_provider
 from app.stages import Stage
@@ -32,15 +33,19 @@ ROUNDS = 2
 
 
 async def bench(provider: LLMProvider, timeout: float) -> None:
-    prompts = [build_user_prompt(Stage.ENGAGED, "hi", None, m) for m in MESSAGES] * ROUNDS
-    await provider.generate(SYSTEM_PROMPT, prompts[0])  # warm-up, not counted
+    lead = Lead("0", Stage.ENGAGED, "hi", "hi", None, None)
+    prompts = [build_user_prompt(lead, m, "https://example.com") for m in MESSAGES] * ROUNDS
+    await provider.generate(SYSTEM_PROMPT, prompts[0], json_output=True)
 
     times_ms: list[float] = []
     failures = 0
     for prompt in prompts:
         started = time.perf_counter()
         try:
-            await asyncio.wait_for(provider.generate(SYSTEM_PROMPT, prompt), timeout=timeout)
+            await asyncio.wait_for(
+                provider.generate(SYSTEM_PROMPT, prompt, json_output=True),
+                timeout=timeout,
+            )
         except (LLMError, asyncio.TimeoutError) as exc:
             failures += 1
             print(f"  [{provider.name}] failure: {type(exc).__name__}: {exc}")

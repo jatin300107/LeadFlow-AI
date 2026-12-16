@@ -1,4 +1,4 @@
-from __future__ import annotations
+'''from __future__ import annotations
 
 import asyncio
 import json
@@ -10,8 +10,7 @@ import httpx
 from fastapi import BackgroundTasks, FastAPI, Request, Response
 from fastapi.responses import PlainTextResponse
 
-from app import channel, crm
-from app.bot import generate_reply
+from app import bot, channel, crm
 from app.config import Settings, get_settings
 from app.exceptions import (
     BotError,
@@ -19,7 +18,7 @@ from app.exceptions import (
     MessageSendError,
     WebhookValidationError,
 )
-from app.intents import Intent, classify
+from app.intents import Intent
 from app.providers import LLMProvider, build_provider
 from app.stages import next_stage
 
@@ -131,11 +130,9 @@ async def _handle_message(
     stored_text = message.body or NON_TEXT_PLACEHOLDER
     lead, created = await asyncio.to_thread(crm.get_or_create_lead, message.phone, stored_text)
 
-    offered_booking = "book" in (lead.last_reply or "").lower()
-    intent = classify(message.body, offered_booking=offered_booking)
-    new_stage = next_stage(lead.stage, intent, is_first_message=created)
-
-    reply = await generate_reply(provider, settings, lead, message.body, new_stage, intent)
+    analysis = await bot.analyze(provider, settings, lead, message.body)
+    new_stage = next_stage(lead.stage, analysis.intent, is_first_message=created)
+    reply = bot.compose_reply(analysis, settings, lead, new_stage, message.body)
 
     await asyncio.to_thread(
         crm.update_lead,
@@ -143,13 +140,13 @@ async def _handle_message(
         new_stage,
         stored_text,
         reply.text,
-        message.body if intent is Intent.BOOKING else None,
+        message.body if analysis.intent is Intent.BOOKING else None,
     )
 
     logger.info(
-        "phone=***%s stage=%s->%s intent=%s source=%s provider=%s llm_ms=%s total_ms=%d",
-        message.phone[-4:], lead.stage.value, new_stage.value, intent.value,
-        reply.source, reply.provider, reply.latency_ms,
+        "phone=***%s stage=%s->%s intent=%s via=%s reply=%s provider=%s llm_ms=%s total_ms=%d",
+        message.phone[-4:], lead.stage.value, new_stage.value, analysis.intent.value,
+        analysis.intent_source, reply.source, analysis.provider, analysis.latency_ms,
         int((time.perf_counter() - started) * 1000),
     )
-    return reply.text
+    return reply.text '''

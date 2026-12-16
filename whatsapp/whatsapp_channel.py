@@ -1,4 +1,4 @@
-"""Channel integrations."""
+'''Whatsapp Channel integrations.
 from __future__ import annotations
 
 import hashlib
@@ -22,7 +22,7 @@ class IncomingMessage:
 
 
 def verify_subscription(mode: str | None, token: str | None, challenge: str | None, expected_token: str) -> str:
-    """Answer Meta's one-time webhook handshake (the GET request)."""
+   
     if mode != "subscribe" or not hmac.compare_digest(token or "", expected_token):
         raise WebhookValidationError("Webhook verification failed")
     return challenge or ""
@@ -97,4 +97,4 @@ async def send_text(
             f"WhatsApp API returned {exc.response.status_code}: {exc.response.text[:300]}"
         ) from exc
     except httpx.HTTPError as exc:
-        raise MessageSendError(f"WhatsApp API request failed: {exc}") from exc
+        raise MessageSendError(f"WhatsApp API request failed: {exc}") from exc '''

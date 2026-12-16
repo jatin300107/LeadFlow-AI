@@ -16,14 +16,14 @@ from app.exceptions import (
     LLMTimeoutError,
 )
 
-MAX_OUTPUT_TOKENS = 300
+MAX_OUTPUT_TOKENS = 400
 
 
 class LLMProvider(ABC):
     name: str
 
     @abstractmethod
-    async def generate(self, system: str, user: str) -> str:
+    async def generate(self, system: str, user: str, json_output: bool = False) -> str:
         """Return the reply text or raise an LLMError subclass."""
 
 
@@ -36,7 +36,7 @@ class ClaudeProvider(LLMProvider):
         self._client = anthropic.AsyncAnthropic(api_key=api_key, timeout=timeout, max_retries=0)
         self._model = model
 
-    async def generate(self, system: str, user: str) -> str:
+    async def generate(self, system: str, user: str, json_output: bool = False) -> str:
         try:
             response = await self._client.messages.create(
                 model=self._model,
@@ -67,7 +67,7 @@ class GeminiProvider(LLMProvider):
         )
         self._model = model
 
-    async def generate(self, system: str, user: str) -> str:
+    async def generate(self, system: str, user: str, json_output: bool = False) -> str:
         config = types.GenerateContentConfig(
             system_instruction=system,
             max_output_tokens=MAX_OUTPUT_TOKENS,
@@ -75,6 +75,7 @@ class GeminiProvider(LLMProvider):
             # Thinking adds latency and can use up the token budget, leaving empty text.
             # If your chosen Gemini model rejects this setting, remove this line.
             thinking_config=types.ThinkingConfig(thinking_budget=0),
+            response_mime_type="application/json" if json_output else None,
         )
         try:
             response = await self._client.aio.models.generate_content(

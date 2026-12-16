@@ -5,17 +5,19 @@ from enum import Enum
 
 
 class Intent(str, Enum):
-    GREETING = "greeting"    # hi, ok, thanks: no real content
-    INQUIRY = "inquiry"      # real message with content
-    BOOKING = "booking"      # wants a call, meeting, appointment
-    NON_TEXT = "non_text"    # image, voice note, empty body
+    GREETING = "greeting"
+    INQUIRY = "inquiry"
+    BOOKING = "booking"
+    BOOKING_STATUS = "booking_status"
+    NON_TEXT = "non_text"
 
 
 # Tune these lists to the business in the assessment brief.
 _BOOKING_RE = re.compile(
-    r"\b(book|booking|booked|schedule|appointment|call|callback|meeting|meet|demo|visit|slot|zoom)\b"
+    r"\b(book|schedule|appointment|call|callback|meeting|meet|demo|visit|slot|zoom)\b"
     r"|baat karni|baat karna|milna|milte"
 )
+_STATUS_RE = re.compile(r"\b(booked|booking|confirmed|confirmation|status)\b")
 
 _LOW_SIGNAL = {
     "hi", "hii", "hiii", "hello", "hey", "hlo", "helo", "namaste", "नमस्ते",
@@ -28,20 +30,18 @@ _AFFIRMATIVE = {
 }
 
 
-def classify(text: str, offered_booking: bool = False) -> Intent:
-    """Classify one incoming message.
-
-    offered_booking is True when our previous reply invited the person to book,
-    so a bare "yes" counts as a booking request.
-    """
+def classify_keywords(text: str, offered_booking: bool = False, already_booked: bool = False) -> Intent:
+    """Conservative keyword fallback classifier."""
     text = (text or "").strip()
     if not text:
         return Intent.NON_TEXT
-
     cleaned = re.sub(r"[^\w\s]", " ", text.lower())
     tokens = cleaned.split()
-
-    if _BOOKING_RE.search(cleaned):
+    wants_booking = bool(_BOOKING_RE.search(cleaned))
+    asks_status = bool(_STATUS_RE.search(cleaned))
+    if already_booked and (wants_booking or asks_status):
+        return Intent.BOOKING_STATUS
+    if wants_booking:
         return Intent.BOOKING
     if offered_booking and tokens and set(tokens) <= _AFFIRMATIVE:
         return Intent.BOOKING

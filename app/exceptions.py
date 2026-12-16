@@ -56,5 +56,10 @@ class LLMProviderError(LLMError):
 class LLMEmptyResponseError(LLMError):
     """Provider answered but produced no usable text."""
 
+
+class LLMBadOutputError(LLMError):
+    """Provider answered, but not in the JSON shape we asked for."""
+
+
 class MessageSendError(BotError):
     """Failed to send a message to the user."""

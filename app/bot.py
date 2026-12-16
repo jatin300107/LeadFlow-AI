@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 
 from app.config import Settings
 from app.crm import Lead
-from app.exceptions import LLMError
-from app.intents import Intent
+from app.exceptions import LLMBadOutputError, LLMError
+from app.intents import Intent, classify_keywords
 from app.providers import LLMProvider
 from app.stages import Stage
 
@@ -17,20 +19,25 @@ logger = logging.getLogger("whyco.bot")
 MAX_REPLY_CHARS = 1500
 
 # Edit the first line to match the business in the assessment brief.
-SYSTEM_PROMPT = """You are the WhatsApp assistant for a small business that handles customer enquiries.
-Rules:
-- Reply in the same language the customer uses (English or Hinglish).
-- Maximum 2 short sentences. Plain text only, no markdown, no lists.
-- Ask at most one question per reply.
-- Never invent prices, availability or policies. If unsure, say the team will confirm.
-- Never say a booking is confirmed. Booking confirmations are sent separately by the system.
-- Follow the stage goal you are given."""
+SYSTEM_PROMPT = """You are the chat assistant for a small business that handles customer enquiries.
+Answer every customer message with ONE JSON object and nothing else:
+{"intent": "<greeting|inquiry|booking|booking_status>", "reply": "<your reply>"}
 
-STAGE_GOALS = {
-    Stage.NEW: "Greet warmly and ask what they are looking for.",
-    Stage.ENGAGED: "Answer their question helpfully, then invite them to reply 'book' to arrange a call.",
-    Stage.BOOKED: "The customer is already booked. Answer briefly and ask if they need anything else.",
-}
+Intent rules:
+- booking: the customer clearly asks for, or agrees to, a call, meeting or appointment now. A short "yes" or "ok" right after you offered a call counts.
+- booking_status: the customer asks about a booking they already made (is it confirmed, how do you know, change it).
+- inquiry: any other message with real content, including questions about you, "maybe later", or declining a call.
+- greeting: only a greeting, thanks or similar with no content.
+- The word "book" alone does not make it booking. Questions about an existing booking are booking_status, never booking.
+
+Reply rules:
+- Same language as the customer (English or Hinglish). Maximum 2 short sentences. Plain text, at most one question.
+- Never invent prices, availability or policies. If unsure, say the team will confirm.
+- If the customer only greeted, ask what they are looking for.
+- If they have said what they need and you have not offered a call yet, end by inviting them to reply 'book'.
+- For booking_status, answer using the booking facts you are given. If there is no booking, say so and offer to arrange a call.
+- For booking, set reply to an empty string: the system sends the confirmation itself.
+- Never say yourself that a booking is confirmed or scheduled."""
 
 FALLBACK_REPLIES = {
     Stage.NEW: "Hi! Thanks for reaching out. What are you looking for? I'll help you right away.",
@@ -44,18 +51,56 @@ NON_TEXT_REPLY = "I can only read text messages right now. Could you type your q
 @dataclass(frozen=True)
 class Reply:
     text: str
-    source: str                 # "llm", "template" or "fallback"
+    source: str
+
+
+@dataclass(frozen=True)
+class Analysis:
+    intent: Intent
+    llm_text: str | None
+    intent_source: str
     provider: str | None = None
     latency_ms: int | None = None
 
 
-def build_user_prompt(stage: Stage, first_message: str, last_reply: str | None, message: str) -> str:
+_ALLOWED_LLM_INTENTS = {Intent.GREETING, Intent.INQUIRY, Intent.BOOKING, Intent.BOOKING_STATUS}
+
+
+def build_user_prompt(lead: Lead, message: str, booking_link: str) -> str:
+    if lead.stage is Stage.BOOKED:
+        facts = (
+            f"Customer is already booked. Booking note: {lead.booking_details or 'none'}. "
+            f"Booking link: {booking_link}"
+        )
+    else:
+        facts = "Customer has no booking yet."
     return (
-        f"Stage goal: {STAGE_GOALS[stage]}\n"
-        f"Customer's first message: {first_message}\n"
-        f"Your previous reply: {last_reply or 'none'}\n"
+        f"Booking facts: {facts}\n"
+        f"Customer's first message: {lead.first_message}\n"
+        f"Your previous reply: {lead.last_reply or 'none'}\n"
         f"Customer's new message: {message}"
     )
+
+
+def parse_llm_output(raw: str, provider_name: str) -> tuple[Intent, str]:
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        raise LLMBadOutputError("No JSON object in model output", provider_name)
+    try:
+        data = json.loads(text[start:end + 1])
+    except json.JSONDecodeError as exc:
+        raise LLMBadOutputError(f"Invalid JSON: {exc}", provider_name) from exc
+    try:
+        intent = Intent(str(data.get("intent", "")).strip().lower())
+    except ValueError as exc:
+        raise LLMBadOutputError(f"Unknown intent: {data.get('intent')!r}", provider_name) from exc
+    if intent not in _ALLOWED_LLM_INTENTS:
+        raise LLMBadOutputError(f"Intent not allowed from the model: {intent.value}", provider_name)
+    reply = str(data.get("reply", "")).strip()
+    if intent is not Intent.BOOKING and not reply:
+        raise LLMBadOutputError("Empty reply for a non-booking intent", provider_name)
+    return intent, reply
 
 
 def _booking_confirmation(message: str, booking_link: str) -> str:
@@ -65,33 +110,59 @@ def _booking_confirmation(message: str, booking_link: str) -> str:
     )
 
 
-async def generate_reply(
-    provider: LLMProvider,
-    settings: Settings,
-    lead: Lead,
-    message: str,
-    new_stage: Stage,
-    intent: Intent,
-) -> Reply:
-    # Booking and non-text replies are fixed templates so they never depend on the LLM.
-    if intent is Intent.NON_TEXT:
-        return Reply(NON_TEXT_REPLY, "template")
-    if intent is Intent.BOOKING:
-        return Reply(_booking_confirmation(message, settings.booking_link), "template")
+def _offered_booking(lead: Lead) -> bool:
+    return "book" in (lead.last_reply or "").lower()
 
-    prompt = build_user_prompt(new_stage, lead.first_message, lead.last_reply, message)
+
+async def analyze(provider: LLMProvider, settings: Settings, lead: Lead, message: str) -> Analysis:
+    if not message.strip():
+        return Analysis(Intent.NON_TEXT, None, "rules")
+    already_booked = lead.stage is Stage.BOOKED
     started = time.perf_counter()
     try:
-        text = await asyncio.wait_for(
-            provider.generate(SYSTEM_PROMPT, prompt),
+        raw = await asyncio.wait_for(
+            provider.generate(
+                SYSTEM_PROMPT,
+                build_user_prompt(lead, message, settings.booking_link),
+                json_output=True,
+            ),
             timeout=settings.llm_timeout_seconds,
         )
+        intent, text = parse_llm_output(raw, provider.name)
     except asyncio.TimeoutError:
         logger.warning("LLM timeout provider=%s after %.1fs", provider.name, settings.llm_timeout_seconds)
     except LLMError as exc:
         logger.warning("LLM failure provider=%s type=%s detail=%s", exc.provider, type(exc).__name__, exc)
     else:
+        if intent is Intent.BOOKING and already_booked:
+            intent = Intent.BOOKING_STATUS
         latency_ms = int((time.perf_counter() - started) * 1000)
-        return Reply(text[:MAX_REPLY_CHARS], "llm", provider.name, latency_ms)
+        return Analysis(intent, text or None, "llm", provider.name, latency_ms)
+    intent = classify_keywords(
+        message,
+        offered_booking=_offered_booking(lead),
+        already_booked=already_booked,
+    )
+    return Analysis(intent, None, "keywords", provider.name, None)
 
-    return Reply(FALLBACK_REPLIES[new_stage], "fallback", provider.name, None)
+
+def _booking_status_fallback(lead: Lead, booking_link: str) -> str:
+    if lead.booking_details:
+        return (
+            f'Your booking request is on file: "{lead.booking_details[:100]}". '
+            f"You can pick or change your slot here: {booking_link}"
+        )
+    return f"I don't see a booking for you yet. Reply 'book' and I'll arrange a call: {booking_link}"
+
+
+def compose_reply(analysis: Analysis, settings: Settings, lead: Lead, new_stage: Stage, message: str) -> Reply:
+    intent = analysis.intent
+    if intent is Intent.NON_TEXT:
+        return Reply(NON_TEXT_REPLY, "template")
+    if intent is Intent.BOOKING:
+        return Reply(_booking_confirmation(message, settings.booking_link), "template")
+    if analysis.llm_text:
+        return Reply(analysis.llm_text[:MAX_REPLY_CHARS], "llm")
+    if intent is Intent.BOOKING_STATUS:
+        return Reply(_booking_status_fallback(lead, settings.booking_link), "fallback")
+    return Reply(FALLBACK_REPLIES[new_stage], "fallback")
