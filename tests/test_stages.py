@@ -1,4 +1,14 @@
 from app.intents import Intent, classify_keywords
+from app.stages import Stage, next_stage
+
+
+def test_status_question_is_not_a_new_booking():
+    assert classify_keywords("how do you know i am booked", already_booked=True) is Intent.BOOKING_STATUS
+    assert classify_keywords("book a call", already_booked=True) is Intent.BOOKING_STATUS
+
+
+def test_booking_status_never_changes_stage():
+    assert next_stage(Stage.ENGAGED, Intent.BOOKING_STATUS, False) is Stage.ENGAGED
 
 
 def test_fallback_does_not_book_on_questions_or_refusals():

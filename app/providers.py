@@ -79,8 +79,8 @@ class GeminiProvider(LLMProvider):
             max_output_tokens=MAX_OUTPUT_TOKENS,
             temperature=0.4,
             # Thinking adds latency and can use up the token budget, leaving empty text.
-            # If your chosen Gemini model rejects this setting, remove this line.
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
+           
+           
             response_mime_type="application/json" if json_output else None,
         )
         last_error: LLMError | None = None
