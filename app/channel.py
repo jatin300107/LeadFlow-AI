@@ -1,79 +1,96 @@
 from __future__ import annotations
 
-import os
-import re
+import hmac
 from dataclasses import dataclass
-from functools import lru_cache
+from typing import Any
 
-from dotenv import load_dotenv
+import httpx
 
-from app.exceptions import ConfigError
+from app.exceptions import InvalidPayloadError, MessageSendError, WebhookValidationError
 
-load_dotenv()
-
-_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+SEND_TIMEOUT_SECONDS = 10.0
+_MEDIA_KEYS = (
+    "photo", "voice", "audio", "video", "video_note",
+    "document", "sticker", "animation", "contact", "location",
+)
 
 
 @dataclass(frozen=True)
-class Settings:
-    telegram_bot_token: str
-    telegram_webhook_secret: str
-    supabase_url: str
-    supabase_key: str
-    llm_provider: str
-    llm_timeout_seconds: float
-    anthropic_api_key: str
-    claude_model: str
-    gemini_api_key: str
-    gemini_model: str
-    booking_link: str
+class IncomingMessage:
+    contact_id: str     # Telegram chat id, used as the CRM key and as the reply target
+    body: str           # empty for messages with no text or caption
+    update_id: str      # unique per Telegram update, used for duplicate detection
+    message_type: str   # text, photo, voice, ...
 
 
-def _require(name: str) -> str:
-    value = os.getenv(name, "").strip()
-    if not value:
-        raise ConfigError(f"Missing environment variable: {name}")
-    return value
+def validate_secret(header_value: str, expected: str) -> None:
+    """Telegram echoes the secret we gave setWebhook in X-Telegram-Bot-Api-Secret-Token."""
+    if not header_value or not hmac.compare_digest(header_value.encode(), expected.encode()):
+        raise WebhookValidationError("Invalid or missing Telegram secret token")
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = float(raw)
-    except ValueError as exc:
-        raise ConfigError(f"{name} must be a number, got {raw!r}") from exc
-    if value <= 0:
-        raise ConfigError(f"{name} must be greater than 0")
-    return value
+def parse_update(payload: Any) -> IncomingMessage | None:
+    """Return the user's message, or None for updates we deliberately ignore.
 
+    Ignored: edits and other update types, group chats, and messages from bots.
+    """
+    if not isinstance(payload, dict):
+        raise InvalidPayloadError("Update is not a JSON object")
+    update_id = payload.get("update_id")
+    if update_id is None:
+        raise InvalidPayloadError("Update has no update_id")
 
-@lru_cache(maxsize=1)
-def get_settings() -> Settings:
-    provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
-    if provider not in {"claude", "gemini"}:
-        raise ConfigError(f"LLM_PROVIDER must be 'claude' or 'gemini', got {provider!r}")
+    message = payload.get("message")
+    if not isinstance(message, dict):
+        return None
 
-    secret = _require("TELEGRAM_WEBHOOK_SECRET")
-    if not _SECRET_RE.match(secret):
-        raise ConfigError("TELEGRAM_WEBHOOK_SECRET may only contain A-Z, a-z, 0-9, _ and -")
+    chat = message.get("chat")
+    if not isinstance(chat, dict) or "id" not in chat:
+        raise InvalidPayloadError("Message has no chat id")
+    if chat.get("type") != "private":
+        return None
 
-    settings = Settings(
-        telegram_bot_token=_require("TELEGRAM_BOT_TOKEN"),
-        telegram_webhook_secret=secret,
-        supabase_url=_require("SUPABASE_URL"),
-        supabase_key=_require("SUPABASE_KEY"),
-        llm_provider=provider,
-        llm_timeout_seconds=_env_float("LLM_TIMEOUT_SECONDS", 8.0),
-        anthropic_api_key=os.getenv("ANTHROPIC_API_KEY", "").strip(),
-        claude_model=os.getenv("CLAUDE_MODEL", "claude-haiku-5-5").strip(),
-        gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip(),
-        booking_link=_require("BOOKING_LINK"),
+    sender = message.get("from")
+    if isinstance(sender, dict) and sender.get("is_bot"):
+        return None
+
+    text = message.get("text")
+    if isinstance(text, str):
+        message_type = "text"
+        body = text.strip()
+        # Opening the bot sends "/start". Treat it as a plain greeting.
+        if body == "/start" or body.startswith("/start "):
+            body = "Hi"
+    else:
+        caption = message.get("caption")
+        body = caption.strip() if isinstance(caption, str) else ""
+        message_type = next((key for key in _MEDIA_KEYS if key in message), "other")
+
+    return IncomingMessage(
+        contact_id=str(chat["id"]),
+        body=body,
+        update_id=str(update_id),
+        message_type=message_type,
     )
 
-    selected_key = settings.anthropic_api_key if provider == "claude" else settings.gemini_api_key
-    if not selected_key:
-        raise ConfigError(f"LLM_PROVIDER={provider} but its API key is not set")
-    return settings
+
+def _error_description(response: httpx.Response) -> str:
+    try:
+        return str(response.json().get("description", ""))[:200]
+    except (ValueError, AttributeError):
+        return response.text[:200]
+
+
+async def send_text(client: httpx.AsyncClient, *, chat_id: str, text: str, bot_token: str) -> None:
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    try:
+        response = await client.post(
+            url, json={"chat_id": chat_id, "text": text}, timeout=SEND_TIMEOUT_SECONDS
+        )
+    except httpx.HTTPError as exc:
+        # Never put str(exc) in the message: it can contain the URL, and the URL holds the bot token.
+        raise MessageSendError(f"Telegram request failed: {type(exc).__name__}") from None
+    if response.status_code != 200:
+        raise MessageSendError(
+            f"Telegram returned {response.status_code}: {_error_description(response)}"
+        )

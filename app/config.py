@@ -1,7 +1,7 @@
-"""Application configuration."""
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -11,15 +11,13 @@ from app.exceptions import ConfigError
 
 load_dotenv()
 
+_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+
 
 @dataclass(frozen=True)
 class Settings:
-    validate_signature: bool
-    meta_verify_token: str
-    meta_app_secret: str
-    meta_access_token: str
-    meta_phone_number_id: str
-    graph_api_version: str
+    telegram_bot_token: str
+    telegram_webhook_secret: str
     supabase_url: str
     supabase_key: str
     llm_provider: str
@@ -38,13 +36,6 @@ def _require(name: str) -> str:
     return value
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    return raw.strip().lower() in {"1", "true", "yes"}
-
-
 def _env_float(name: str, default: float) -> float:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -60,18 +51,17 @@ def _env_float(name: str, default: float) -> float:
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    validate = _env_bool("VALIDATE_SIGNATURE", True)
-    provider = os.getenv("LLM_PROVIDER", "claude").strip().lower()
+    provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
     if provider not in {"claude", "gemini"}:
         raise ConfigError(f"LLM_PROVIDER must be 'claude' or 'gemini', got {provider!r}")
 
+    secret = _require("TELEGRAM_WEBHOOK_SECRET")
+    if not _SECRET_RE.match(secret):
+        raise ConfigError("TELEGRAM_WEBHOOK_SECRET may only contain A-Z, a-z, 0-9, _ and -")
+
     settings = Settings(
-        validate_signature=validate,
-        meta_verify_token=_require("META_VERIFY_TOKEN"),
-        meta_app_secret=_require("META_APP_SECRET") if validate else os.getenv("META_APP_SECRET", ""),
-        meta_access_token=_require("META_ACCESS_TOKEN"),
-        meta_phone_number_id=_require("META_PHONE_NUMBER_ID"),
-        graph_api_version=os.getenv("GRAPH_API_VERSION", "v23.0").strip(),
+        telegram_bot_token=_require("TELEGRAM_BOT_TOKEN"),
+        telegram_webhook_secret=secret,
         supabase_url=_require("SUPABASE_URL"),
         supabase_key=_require("SUPABASE_KEY"),
         llm_provider=provider,
