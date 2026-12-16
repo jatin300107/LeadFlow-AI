@@ -31,7 +31,7 @@ async def main() -> None:
         raise SystemExit("GEMINI_API_KEY is missing; set it in the environment or .env file.")
 
     model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
-    provider = GeminiProvider(api_key, model, REQUEST_TIMEOUT_SECONDS + 2)
+    provider = GeminiProvider(api_key, [model], REQUEST_TIMEOUT_SECONDS + 2)
 
     started = time.perf_counter()
     try:

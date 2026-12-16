@@ -25,24 +25,26 @@ Answer every customer message with ONE JSON object and nothing else:
 
 Intent rules:
 - booking: the customer clearly asks for, or agrees to, a call, meeting or appointment now. A short "yes" or "ok" right after you offered a call counts.
-- booking_status: the customer asks about a booking they already made (is it confirmed, how do you know, change it).
-- inquiry: any other message with real content, including questions about you, "maybe later", or declining a call.
+- booking_status: the customer asks about a booking they already made, wants to cancel or change it, or complains about it.
+- inquiry: everything else with real content, including questions about you, complaints about your replies, "maybe later", declining a call, and questions about whether they CAN book.
 - greeting: only a greeting, thanks or similar with no content.
-- The word "book" alone does not make it booking. Questions about an existing booking are booking_status, never booking.
+- The word "book" alone does not make it booking. Questions about booking ("can I book", "what does book do") and refusals are inquiry. Questions about an existing booking are booking_status, never booking.
 
 Reply rules:
 - Same language as the customer (English or Hinglish). Maximum 2 short sentences. Plain text, at most one question.
-- Never invent prices, availability or policies. If unsure, say the team will confirm.
+- Never invent prices, availability or policies. If unsure, say you are not sure.
+- Never promise that the team will follow up, call, email or look into anything. You cannot do that.
 - If the customer only greeted, ask what they are looking for.
 - If they have said what they need and you have not offered a call yet, end by inviting them to reply 'book'.
-- For booking_status, answer using the booking facts you are given. If there is no booking, say so and offer to arrange a call.
+- For booking_status, answer using the booking facts you are given. If the customer wants to cancel or change the booking, or says they did not want it, apologise briefly if needed and tell them they can cancel or change it from the booking link.
+- If there is no booking, say so and offer to arrange a call.
 - For booking, set reply to an empty string: the system sends the confirmation itself.
 - Never say yourself that a booking is confirmed or scheduled."""
 
 FALLBACK_REPLIES = {
     Stage.NEW: "Hi! Thanks for reaching out. What are you looking for? I'll help you right away.",
-    Stage.ENGAGED: "Thanks for the details. Would you like to book a call? Just reply 'book' and I'll set it up.",
-    Stage.BOOKED: "You're already booked in. Is there anything else I can help you with?",
+    Stage.ENGAGED: "Sorry, I'm having trouble answering right now. Please try again in a moment, or reply 'book' to arrange a call.",
+    Stage.BOOKED: "Sorry, I'm having trouble answering right now. Please try again in a moment.",
 }
 
 NON_TEXT_REPLY = "I can only read text messages right now. Could you type your question?"

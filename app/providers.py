@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import logging
 
 import anthropic
 from google import genai
@@ -11,12 +12,14 @@ from app.config import Settings
 from app.exceptions import (
     ConfigError,
     LLMEmptyResponseError,
+    LLMError,
     LLMProviderError,
     LLMRateLimitError,
     LLMTimeoutError,
 )
 
 MAX_OUTPUT_TOKENS = 400
+logger = logging.getLogger("whyco.providers")
 
 
 class LLMProvider(ABC):
@@ -57,15 +60,18 @@ class ClaudeProvider(LLMProvider):
         return text
 
 
+_CAPACITY_CODES = {429, 500, 503, 504}
+
+
 class GeminiProvider(LLMProvider):
     name = "gemini"
 
-    def __init__(self, api_key: str, model: str, timeout: float) -> None:
+    def __init__(self, api_key: str, models: list[str], timeout: float) -> None:
         self._client = genai.Client(
             api_key=api_key,
             http_options=types.HttpOptions(timeout=int(timeout * 1000)),  # milliseconds
         )
-        self._model = model
+        self._models = models
 
     async def generate(self, system: str, user: str, json_output: bool = False) -> str:
         config = types.GenerateContentConfig(
@@ -77,19 +83,33 @@ class GeminiProvider(LLMProvider):
             thinking_config=types.ThinkingConfig(thinking_budget=0),
             response_mime_type="application/json" if json_output else None,
         )
-        try:
-            response = await self._client.aio.models.generate_content(
-                model=self._model, contents=user, config=config
-            )
-        except genai_errors.APIError as exc:
-            if exc.code == 429:
-                raise LLMRateLimitError(str(exc), self.name) from exc
-            raise LLMProviderError(str(exc), self.name) from exc
+        last_error: LLMError | None = None
+        for model in self._models:
+            try:
+                response = await self._client.aio.models.generate_content(
+                    model=model, contents=user, config=config
+                )
+            except genai_errors.APIError as exc:
+                if exc.code == 429:
+                    last_error = LLMRateLimitError(str(exc), self.name)
+                else:
+                    last_error = LLMProviderError(str(exc), self.name)
+                if exc.code in _CAPACITY_CODES:
+                    logger.warning(
+                        "Gemini model %s unavailable (code %s), trying next",
+                        model,
+                        exc.code,
+                    )
+                    continue
+                raise last_error from exc
 
-        text = (response.text or "").strip()
-        if not text:
-            raise LLMEmptyResponseError("Gemini returned no text", self.name)
-        return text
+            text = (response.text or "").strip()
+            if not text:
+                last_error = LLMEmptyResponseError(f"{model} returned no text", self.name)
+                continue
+            return text
+
+        raise last_error or LLMProviderError("No Gemini model configured", self.name)
 
 
 def build_provider(name: str, settings: Settings) -> LLMProvider:
@@ -103,5 +123,9 @@ def build_provider(name: str, settings: Settings) -> LLMProvider:
     if name == "gemini":
         if not settings.gemini_api_key:
             raise ConfigError("GEMINI_API_KEY is not set")
-        return GeminiProvider(settings.gemini_api_key, settings.gemini_model, sdk_timeout)
+        models = [settings.gemini_model]
+        fallback = settings.gemini_fallback_model
+        if fallback and fallback != settings.gemini_model:
+            models.append(fallback)
+        return GeminiProvider(settings.gemini_api_key, models, sdk_timeout)
     raise ConfigError(f"Unknown provider: {name!r}")

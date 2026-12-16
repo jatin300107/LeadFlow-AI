@@ -26,6 +26,7 @@ class Settings:
     claude_model: str
     gemini_api_key: str
     gemini_model: str
+    gemini_fallback_model: str
     booking_link: str
 
 
@@ -70,6 +71,7 @@ def get_settings() -> Settings:
         claude_model=os.getenv("CLAUDE_MODEL", "claude-haiku-5-5").strip(),
         gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip(),
+        gemini_fallback_model=os.getenv("GEMINI_FALLBACK_MODEL", "").strip(),
         booking_link=_require("BOOKING_LINK"),
     )
 

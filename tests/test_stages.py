@@ -1,0 +1,19 @@
+from app.intents import Intent, classify_keywords
+
+
+def test_fallback_does_not_book_on_questions_or_refusals():
+    assert classify_keywords("okk can i book whenever i want to") is Intent.INQUIRY
+    assert classify_keywords("no i dont want to book now") is Intent.INQUIRY
+    assert classify_keywords("i didnt wanted to book but u did") is Intent.INQUIRY
+    assert classify_keywords("what does sending book does") is Intent.INQUIRY
+    assert classify_keywords("I wouldn't book now") is Intent.INQUIRY
+    assert classify_keywords("I cannot book now") is Intent.INQUIRY
+    assert classify_keywords("please book a call with me now tomorrow next week") is Intent.INQUIRY
+    assert classify_keywords("yes yes yes yes yes yes yes yes yes", offered_booking=True) is Intent.INQUIRY
+
+
+def test_fallback_still_books_on_direct_requests():
+    assert classify_keywords("book") is Intent.BOOKING
+    assert classify_keywords("yeahh book") is Intent.BOOKING
+    assert classify_keywords("please book a call") is Intent.BOOKING
+    assert classify_keywords("kal call karo") is Intent.BOOKING
