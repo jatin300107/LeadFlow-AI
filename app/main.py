@@ -8,7 +8,6 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, Request, Response
-from fastapi.responses import PlainTextResponse
 
 from app import channel, crm
 from app.bot import generate_reply
@@ -24,6 +23,8 @@ from app.providers import LLMProvider, build_provider
 from app.stages import next_stage
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+# httpx logs full request URLs at INFO level, and Telegram's URL contains the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("whyco")
 
 NON_TEXT_PLACEHOLDER = "[non-text message]"
@@ -49,46 +50,29 @@ async def health() -> dict:
     return {"status": "ok"}
 
 
-@app.get("/webhook")
-async def verify_webhook(request: Request) -> Response:
-    """Meta calls this once when you save the webhook in its dashboard."""
-    settings: Settings = request.app.state.settings
-    params = request.query_params
-    try:
-        challenge = channel.verify_subscription(
-            params.get("hub.mode"),
-            params.get("hub.verify_token"),
-            params.get("hub.challenge"),
-            settings.meta_verify_token,
-        )
-    except WebhookValidationError as exc:
-        logger.warning("Webhook verification rejected: %s", exc)
-        return Response(status_code=403)
-    return PlainTextResponse(challenge)
-
-
 @app.post("/webhook")
-async def receive_webhook(request: Request, background: BackgroundTasks) -> Response:
+async def receive_update(request: Request, background: BackgroundTasks) -> Response:
     settings: Settings = request.app.state.settings
-    raw_body = await request.body()  # the signature is computed over these exact bytes
 
     try:
-        if settings.validate_signature:
-            channel.validate_signature(
-                raw_body,
-                request.headers.get("X-Hub-Signature-256", ""),
-                settings.meta_app_secret,
-            )
-        messages = channel.parse_incoming(json.loads(raw_body or b"{}"))
+        channel.validate_secret(
+            request.headers.get("X-Telegram-Bot-Api-Secret-Token", ""),
+            settings.telegram_webhook_secret,
+        )
     except WebhookValidationError:
-        logger.warning("Rejected request with invalid signature")
+        logger.warning("Rejected request with invalid secret token")
         return Response(status_code=403)
-    except (InvalidPayloadError, json.JSONDecodeError) as exc:
-        logger.warning("Rejected bad payload: %s", exc)
-        return Response(status_code=400)
 
-    # Answer Meta immediately. Slow LLM calls must not make Meta retry the webhook.
-    for message in messages:
+    # The secret matched, so this really is Telegram. Telegram retries any non-200
+    # answer, so a malformed update is logged and acknowledged instead of rejected.
+    try:
+        message = channel.parse_update(json.loads(await request.body() or b"{}"))
+    except (InvalidPayloadError, json.JSONDecodeError) as exc:
+        logger.warning("Ignoring malformed update: %s", exc)
+        return Response(status_code=200)
+
+    if message is not None:
+        # Answer Telegram immediately. Slow LLM calls must not trigger retries.
         background.add_task(_process_message, request.app, message)
     return Response(status_code=200)
 
@@ -109,14 +93,12 @@ async def _process_message(app: FastAPI, message: channel.IncomingMessage) -> No
     try:
         await channel.send_text(
             app.state.http,
-            to=message.phone,
+            chat_id=message.contact_id,
             text=reply_text,
-            phone_number_id=settings.meta_phone_number_id,
-            access_token=settings.meta_access_token,
-            api_version=settings.graph_api_version,
+            bot_token=settings.telegram_bot_token,
         )
     except MessageSendError as exc:
-        logger.error("Could not deliver reply to ***%s: %s", message.phone[-4:], exc)
+        logger.error("Could not deliver reply to ***%s: %s", message.contact_id[-4:], exc)
 
 
 async def _handle_message(
@@ -124,12 +106,12 @@ async def _handle_message(
 ) -> str | None:
     started = time.perf_counter()
 
-    if not await asyncio.to_thread(crm.mark_message_processed, message.message_id):
-        logger.info("Duplicate delivery ignored id=%s", message.message_id)
+    if not await asyncio.to_thread(crm.mark_message_processed, message.update_id):
+        logger.info("Duplicate delivery ignored update_id=%s", message.update_id)
         return None
 
     stored_text = message.body or NON_TEXT_PLACEHOLDER
-    lead, created = await asyncio.to_thread(crm.get_or_create_lead, message.phone, stored_text)
+    lead, created = await asyncio.to_thread(crm.get_or_create_lead, message.contact_id, stored_text)
 
     offered_booking = "book" in (lead.last_reply or "").lower()
     intent = classify(message.body, offered_booking=offered_booking)
@@ -139,7 +121,7 @@ async def _handle_message(
 
     await asyncio.to_thread(
         crm.update_lead,
-        message.phone,
+        message.contact_id,
         new_stage,
         stored_text,
         reply.text,
@@ -147,8 +129,8 @@ async def _handle_message(
     )
 
     logger.info(
-        "phone=***%s stage=%s->%s intent=%s source=%s provider=%s llm_ms=%s total_ms=%d",
-        message.phone[-4:], lead.stage.value, new_stage.value, intent.value,
+        "contact=***%s stage=%s->%s intent=%s source=%s provider=%s llm_ms=%s total_ms=%d",
+        message.contact_id[-4:], lead.stage.value, new_stage.value, intent.value,
         reply.source, reply.provider, reply.latency_ms,
         int((time.perf_counter() - started) * 1000),
     )

@@ -19,7 +19,7 @@ UNIQUE_VIOLATION = "23505"
 
 @dataclass(frozen=True)
 class Lead:
-    phone: str
+    contact_id: str
     stage: Stage
     first_message: str
     last_message: str
@@ -29,7 +29,7 @@ class Lead:
     @classmethod
     def from_row(cls, row: dict) -> "Lead":
         return cls(
-            phone=row["phone"],
+            contact_id=row["contact_id"],
             stage=parse_stage(row["stage"]),
             first_message=row.get("first_message") or "",
             last_message=row.get("last_message") or "",
@@ -56,8 +56,8 @@ def _crm_errors(action: str) -> Iterator[None]:
         raise CRMError(f"CRM {action} failed: {exc}") from exc
 
 
-def _find(phone: str) -> Lead | None:
-    result = _db().table("leads").select("*").eq("phone", phone).limit(1).execute()
+def _find(contact_id: str) -> Lead | None:
+    result = _db().table("leads").select("*").eq("contact_id", contact_id).limit(1).execute()
     return Lead.from_row(result.data[0]) if result.data else None
 
 
@@ -73,10 +73,10 @@ def mark_message_processed(message_sid: str) -> bool:
     return True
 
 
-def get_or_create_lead(phone: str, first_message: str) -> tuple[Lead, bool]:
-    """Return (lead, created). The unique phone column prevents duplicate rows."""
+def get_or_create_lead(contact_id: str, first_message: str) -> tuple[Lead, bool]:
+    """Return (lead, created). The unique contact_id column prevents duplicate rows."""
     with _crm_errors("lead lookup"):
-        existing = _find(phone)
+        existing = _find(contact_id)
         if existing:
             return existing, False
         try:
@@ -84,7 +84,7 @@ def get_or_create_lead(phone: str, first_message: str) -> tuple[Lead, bool]:
                 _db()
                 .table("leads")
                 .insert({
-                    "phone": phone,
+                    "contact_id": contact_id,
                     "stage": Stage.NEW.value,
                     "first_message": first_message,
                     "last_message": first_message,
@@ -96,14 +96,14 @@ def get_or_create_lead(phone: str, first_message: str) -> tuple[Lead, bool]:
             if exc.code != UNIQUE_VIOLATION:
                 raise
         # Two messages from a new number arrived at once and the other one won the insert.
-        existing = _find(phone)
+        existing = _find(contact_id)
         if existing is None:
             raise CRMError("Lead missing right after a unique violation")
         return existing, False
 
 
 def update_lead(
-    phone: str,
+    contact_id: str,
     stage: Stage,
     last_message: str,
     last_reply: str,
@@ -118,6 +118,6 @@ def update_lead(
     if booking_details:
         payload["booking_details"] = booking_details
     with _crm_errors("lead update"):
-        result = _db().table("leads").update(payload).eq("phone", phone).execute()
+        result = _db().table("leads").update(payload).eq("contact_id", contact_id).execute()
         if not result.data:
-            raise LeadNotFoundError(f"No lead found for phone ending {phone[-4:]}")
+            raise LeadNotFoundError(f"No lead found for contact_id ending {contact_id[-4:]}")
