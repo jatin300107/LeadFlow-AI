@@ -27,3 +27,25 @@ def test_fallback_still_books_on_direct_requests():
     assert classify_keywords("yeahh book") is Intent.BOOKING
     assert classify_keywords("please book a call") is Intent.BOOKING
     assert classify_keywords("kal call karo") is Intent.BOOKING
+
+
+def test_cancel_moves_booked_back_to_engaged():
+    assert next_stage(Stage.BOOKED, Intent.CANCEL, False) is Stage.ENGAGED
+
+
+def test_cancel_without_a_booking_changes_nothing():
+    assert next_stage(Stage.ENGAGED, Intent.CANCEL, False) is Stage.ENGAGED
+    assert next_stage(Stage.NEW, Intent.CANCEL, False) is Stage.NEW
+
+
+def test_can_rebook_after_cancel():
+    assert next_stage(Stage.ENGAGED, Intent.BOOKING, False) is Stage.BOOKED
+
+
+def test_keyword_cancel_rules():
+    assert classify_keywords("cancel it", already_booked=True) is Intent.CANCEL
+    assert classify_keywords("no unbook me i dont want booking rn", already_booked=True) is Intent.CANCEL
+    assert classify_keywords("dont cancel", already_booked=True) is Intent.INQUIRY
+    assert classify_keywords("can't cancel", already_booked=True) is Intent.INQUIRY
+    assert classify_keywords("can i cancel?", already_booked=True) is Intent.INQUIRY
+    assert classify_keywords("cancel", already_booked=False) is Intent.INQUIRY

@@ -28,8 +28,11 @@ def next_stage(current: Stage, intent: Intent, is_first_message: bool) -> Stage:
     - A booking request always moves the lead to Booked.
     - A real message moves New to Engaged, but never on the very first message.
     - Greetings, acknowledgements and non-text messages change nothing.
-    - A stage never moves backwards.
+    - Cancellation moves Booked back to Engaged; other transitions never move backwards.
     """
+
+    if intent is Intent.CANCEL:
+        return Stage.ENGAGED if current is Stage.BOOKED else current
     if intent is Intent.BOOKING:
         target = Stage.BOOKED
     elif intent is Intent.INQUIRY and not is_first_message:

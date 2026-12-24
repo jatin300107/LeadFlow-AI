@@ -21,11 +21,12 @@ MAX_REPLY_CHARS = 1500
 # Edit the first line to match the business in the assessment brief.
 SYSTEM_PROMPT = """You are the chat assistant for a small business that handles customer enquiries.
 Answer every customer message with ONE JSON object and nothing else:
-{"intent": "<greeting|inquiry|booking|booking_status>", "reply": "<your reply>"}
+{"intent": "<greeting|inquiry|booking|booking_status|cancel>", "reply": "<your reply>"}
 
 Intent rules:
 - booking: the customer clearly asks for, or agrees to, a call, meeting or appointment now. A short "yes" or "ok" right after you offered a call counts.
-- booking_status: the customer asks about a booking they already made, wants to cancel or change it, or complains about it.
+- cancel: the customer clearly asks to cancel or undo an existing booking now ("cancel it", "unbook me"). Set reply to an empty string: the system sends the cancellation message itself.
+- booking_status: the customer asks about a booking they already made, wants to change or reschedule it, or complains about it, without clearly asking to cancel.
 - inquiry: everything else with real content, including questions about you, complaints about your replies, "maybe later", declining a call, and questions about whether they CAN book.
 - greeting: only a greeting, thanks or similar with no content.
 - The word "book" alone does not make it booking. Questions about booking ("can I book", "what does book do") and refusals are inquiry. Questions about an existing booking are booking_status, never booking.
@@ -36,7 +37,7 @@ Reply rules:
 - Never promise that the team will follow up, call, email or look into anything. You cannot do that.
 - If the customer only greeted, ask what they are looking for.
 - If they have said what they need and you have not offered a call yet, end by inviting them to reply 'book'.
-- For booking_status, answer using the booking facts you are given. If the customer wants to cancel or change the booking, or says they did not want it, apologise briefly if needed and tell them they can cancel or change it from the booking link.
+- For booking_status, answer using the booking facts you are given. If they want to change the time, tell them they can pick a new slot from the booking link. If they say they did not want the booking, apologise briefly and tell them to reply 'cancel' to cancel it.
 - If there is no booking, say so and offer to arrange a call.
 - For booking, set reply to an empty string: the system sends the confirmation itself.
 - Never say yourself that a booking is confirmed or scheduled."""
@@ -49,7 +50,10 @@ FALLBACK_REPLIES = {
 
 NON_TEXT_REPLY = "I can only read text messages right now. Could you type your question?"
 
-
+CANCEL_REPLY = (
+    "Done, your request is cancelled. If you picked a time slot, please also cancel it "
+    "from your Calendly confirmation email. Message me any time to arrange a call again."
+)
 @dataclass(frozen=True)
 class Reply:
     text: str
@@ -65,7 +69,11 @@ class Analysis:
     latency_ms: int | None = None
 
 
-_ALLOWED_LLM_INTENTS = {Intent.GREETING, Intent.INQUIRY, Intent.BOOKING, Intent.BOOKING_STATUS}
+
+
+_ALLOWED_LLM_INTENTS = {
+    Intent.GREETING, Intent.INQUIRY, Intent.BOOKING, Intent.BOOKING_STATUS, Intent.CANCEL
+}
 
 
 def build_user_prompt(lead: Lead, message: str, booking_link: str) -> str:
@@ -100,7 +108,7 @@ def parse_llm_output(raw: str, provider_name: str) -> tuple[Intent, str]:
     if intent not in _ALLOWED_LLM_INTENTS:
         raise LLMBadOutputError(f"Intent not allowed from the model: {intent.value}", provider_name)
     reply = str(data.get("reply", "")).strip()
-    if intent is not Intent.BOOKING and not reply:
+    if intent not in (Intent.BOOKING, Intent.CANCEL) and not reply:
         raise LLMBadOutputError("Empty reply for a non-booking intent", provider_name)
     return intent, reply
 
@@ -136,7 +144,10 @@ async def analyze(provider: LLMProvider, settings: Settings, lead: Lead, message
     except LLMError as exc:
         logger.warning("LLM failure provider=%s type=%s detail=%s", exc.provider, type(exc).__name__, exc)
     else:
+        # Enforce state-dependent intent rules independently of model output.
         if intent is Intent.BOOKING and already_booked:
+            intent = Intent.BOOKING_STATUS
+        elif intent is Intent.CANCEL and not already_booked:
             intent = Intent.BOOKING_STATUS
         latency_ms = int((time.perf_counter() - started) * 1000)
         return Analysis(intent, text or None, "llm", provider.name, latency_ms)
@@ -161,8 +172,11 @@ def compose_reply(analysis: Analysis, settings: Settings, lead: Lead, new_stage:
     intent = analysis.intent
     if intent is Intent.NON_TEXT:
         return Reply(NON_TEXT_REPLY, "template")
+    if intent is Intent.CANCEL:
+        return Reply(CANCEL_REPLY, "template")
     if intent is Intent.BOOKING:
         return Reply(_booking_confirmation(message, settings.booking_link), "template")
+
     if analysis.llm_text:
         return Reply(analysis.llm_text[:MAX_REPLY_CHARS], "llm")
     if intent is Intent.BOOKING_STATUS:

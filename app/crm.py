@@ -108,14 +108,17 @@ def update_lead(
     last_message: str,
     last_reply: str,
     booking_details: str | None = None,
+    clear_booking: bool = False,
 ) -> None:
-    payload = {
+    payload: dict[str, str | None] = {
         "stage": stage.value,
         "last_message": last_message,
         "last_reply": last_reply,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
-    if booking_details:
+    if clear_booking:
+        payload["booking_details"] = None
+    elif booking_details:
         payload["booking_details"] = booking_details
     with _crm_errors("lead update"):
         result = _db().table("leads").update(payload).eq("contact_id", contact_id).execute()

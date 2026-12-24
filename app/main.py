@@ -123,6 +123,7 @@ async def _handle_message(
         stored_text,
         reply.text,
         message.body if analysis.intent is Intent.BOOKING else None,
+        analysis.intent is Intent.CANCEL,
     )
 
     logger.info(
