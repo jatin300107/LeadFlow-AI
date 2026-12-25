@@ -63,3 +63,7 @@ class LLMBadOutputError(LLMError):
 
 class MessageSendError(BotError):
     """Failed to send a message to the user."""
+
+
+class BookingError(BotError):
+    """Booking details are missing """

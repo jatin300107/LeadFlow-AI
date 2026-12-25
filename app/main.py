@@ -113,6 +113,7 @@ async def _handle_message(
     lead, created = await asyncio.to_thread(crm.get_or_create_lead, message.contact_id, stored_text)
 
     analysis = await bot.analyze(provider, settings, lead, message.body)
+    print(f"Analysis: intent={analysis.intent.value} source={analysis.intent_source} provider={analysis.provider} latency_ms={analysis.latency_ms} booking_details={analysis.Booking_details}")
     new_stage = next_stage(lead.stage, analysis.intent, is_first_message=created)
     reply = bot.compose_reply(analysis, settings, lead, new_stage, message.body)
 
@@ -122,7 +123,7 @@ async def _handle_message(
         new_stage,
         stored_text,
         reply.text,
-        message.body if analysis.intent is Intent.BOOKING else None,
+        analysis.Booking_details if analysis.intent is Intent.BOOKING or analysis.intent is Intent.RESCHEDULE else None,
         analysis.intent is Intent.CANCEL,
     )
 

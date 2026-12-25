@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from app.config import Settings
 from app.crm import Lead
-from app.exceptions import LLMBadOutputError, LLMError
+from app.exceptions import LLMBadOutputError, LLMError , BookingError
 from app.intents import Intent, classify_keywords
 from app.providers import LLMProvider
 from app.stages import Stage
@@ -21,16 +21,18 @@ MAX_REPLY_CHARS = 1500
 # Edit the first line to match the business in the assessment brief.
 SYSTEM_PROMPT = """You are the chat assistant for a small business that handles customer enquiries.
 Answer every customer message with ONE JSON object and nothing else:
-{"intent": "<greeting|inquiry|booking|booking_status|cancel>", "reply": "<your reply>"}
+{"intent": "<greeting|inquiry|booking|booking_status|cancel|reschedule>", "reply": "<your reply>", "booking_details": "<booking details> if rescheduling or booking intent, else empty string>"}
 
 Intent rules:
 - booking: the customer clearly asks for, or agrees to, a call, meeting or appointment now. A short "yes" or "ok" right after you offered a call counts.
 - cancel: the customer clearly asks to cancel or undo an existing booking now ("cancel it", "unbook me"). Set reply to an empty string: the system sends the cancellation message itself.
 - booking_status: the customer asks about a booking they already made, wants to change or reschedule it, or complains about it, without clearly asking to cancel.
+- reschedule: the customer wants to change the time or date of an existing booking.
 - inquiry: everything else with real content, including questions about you, complaints about your replies, "maybe later", declining a call, and questions about whether they CAN book.
 - greeting: only a greeting, thanks or similar with no content.
-- The word "book" alone does not make it booking. Questions about booking ("can I book", "what does book do") and refusals are inquiry. Questions about an existing booking are booking_status, never booking.
-
+- The word "book" alone does not make it booking. Questions about booking ("can I book", "what does book do") and refusals are inquiry. Questions about an existing booking are booking_status, never booking. 
+- special reply format on rescheduling and booking intent return with booking details feild too.
+- booking details must contain the timing and date of the booking or rescheduling request. If the customer does not specify a time, you can say "customer wants to book/reschedule a call, but did not specify a time".
 Reply rules:
 - Same language as the customer (English or Hinglish). Maximum 2 short sentences. Plain text, at most one question.
 - Never invent prices, availability or policies. If unsure, say you are not sure.
@@ -67,12 +69,13 @@ class Analysis:
     intent_source: str
     provider: str | None = None
     latency_ms: int | None = None
+    Booking_details: str | None = None
 
 
 
 
 _ALLOWED_LLM_INTENTS = {
-    Intent.GREETING, Intent.INQUIRY, Intent.BOOKING, Intent.BOOKING_STATUS, Intent.CANCEL
+    Intent.GREETING, Intent.INQUIRY, Intent.BOOKING, Intent.BOOKING_STATUS, Intent.CANCEL, Intent.RESCHEDULE
 }
 
 
@@ -108,17 +111,27 @@ def parse_llm_output(raw: str, provider_name: str) -> tuple[Intent, str]:
     if intent not in _ALLOWED_LLM_INTENTS:
         raise LLMBadOutputError(f"Intent not allowed from the model: {intent.value}", provider_name)
     reply = str(data.get("reply", "")).strip()
-    if intent not in (Intent.BOOKING, Intent.CANCEL) and not reply:
+    if intent not in (Intent.BOOKING, Intent.CANCEL, Intent.RESCHEDULE) and not reply:
         raise LLMBadOutputError("Empty reply for a non-booking intent", provider_name)
-    return intent, reply
+    if intent in (Intent.BOOKING, Intent.RESCHEDULE):
+        booking_details = str(data.get("booking_details", "")).strip()
+        if not booking_details:
+            raise LLMBadOutputError("Empty booking_details for a booking/reschedule intent", provider_name)
+    return intent, reply , booking_details if intent in (Intent.BOOKING, Intent.RESCHEDULE) else None
 
 
-def _booking_confirmation(message: str, booking_link: str) -> str:
+
+def _booking_confirmation(message: str, booking_link: str,booking_details: str) -> str:
     return (
-        f'Done! Your booking request is confirmed. Noted: "{message[:100]}". '
+        f'Done! Your booking request is confirmed. Noted: "{booking_details}". '
         f"Pick or change your slot here: {booking_link}"
     )
 
+def _booking_reschedule_confirmation(message: str, booking_link: str,booking_details: str) -> str:
+    return (
+        f'Done! Your rescheduling request is confirmed and your booking details are updated. Noted: "{booking_details}". '
+        f"Pick or change your slot here: {booking_link}"
+    )
 
 def _offered_booking(lead: Lead) -> bool:
     return "book" in (lead.last_reply or "").lower()
@@ -138,7 +151,10 @@ async def analyze(provider: LLMProvider, settings: Settings, lead: Lead, message
             ),
             timeout=settings.llm_timeout_seconds,
         )
-        intent, text = parse_llm_output(raw, provider.name)
+        print(raw)
+        intent, text, booking_details = parse_llm_output(raw, provider.name)
+        if not booking_details and intent in (Intent.BOOKING, Intent.RESCHEDULE):
+            raise BookingError("Booking details are missing in the model output")
     except asyncio.TimeoutError:
         logger.warning("LLM timeout provider=%s after %.1fs", provider.name, settings.llm_timeout_seconds)
     except LLMError as exc:
@@ -150,13 +166,13 @@ async def analyze(provider: LLMProvider, settings: Settings, lead: Lead, message
         elif intent is Intent.CANCEL and not already_booked:
             intent = Intent.BOOKING_STATUS
         latency_ms = int((time.perf_counter() - started) * 1000)
-        return Analysis(intent, text or None, "llm", provider.name, latency_ms)
+        return Analysis(intent, text or None, "llm", provider.name, latency_ms,booking_details if intent in (Intent.BOOKING, Intent.RESCHEDULE) else None)
     intent = classify_keywords(
         message,
         offered_booking=_offered_booking(lead),
         already_booked=already_booked,
     )
-    return Analysis(intent, None, "keywords", provider.name, None)
+    return Analysis(intent, None, "keywords", provider.name, None,booking_details)
 
 
 def _booking_status_fallback(lead: Lead, booking_link: str) -> str:
@@ -175,8 +191,9 @@ def compose_reply(analysis: Analysis, settings: Settings, lead: Lead, new_stage:
     if intent is Intent.CANCEL:
         return Reply(CANCEL_REPLY, "template")
     if intent is Intent.BOOKING:
-        return Reply(_booking_confirmation(message, settings.booking_link), "template")
-
+        return Reply(_booking_confirmation(message, settings.booking_link, analysis.Booking_details), "template")
+    if intent is Intent.RESCHEDULE:
+        return Reply(_booking_reschedule_confirmation(message, settings.booking_link, analysis.Booking_details), "template")
     if analysis.llm_text:
         return Reply(analysis.llm_text[:MAX_REPLY_CHARS], "llm")
     if intent is Intent.BOOKING_STATUS:
