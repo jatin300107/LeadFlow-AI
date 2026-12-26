@@ -1,5 +1,5 @@
 from __future__ import annotations
-
+from datetime import datetime
 import asyncio
 import json
 import logging
@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from app.config import Settings
 from app.crm import Lead
-from app.exceptions import LLMBadOutputError, LLMError , BookingError
+from app.exceptions import LLMBadOutputError, LLMError , BookingError , MissingDateTime
 from app.intents import Intent, classify_keywords
 from app.providers import LLMProvider
 from app.stages import Stage
@@ -19,9 +19,9 @@ logger = logging.getLogger("whyco.bot")
 MAX_REPLY_CHARS = 1500
 
 # Edit the first line to match the business in the assessment brief.
-SYSTEM_PROMPT = """You are the chat assistant for a small business that handles customer enquiries.
+SYSTEM_PROMPT = f"""You are the chat assistant for a small business that handles customer enquiries.
 Answer every customer message with ONE JSON object and nothing else:
-{"intent": "<greeting|inquiry|booking|booking_status|cancel|reschedule>", "reply": "<your reply>", "booking_details": "<booking details> if rescheduling or booking intent, else empty string>"}
+{{"intent": "<greeting|inquiry|booking|booking_status|cancel|reschedule>", "reply": "<your reply>","booking_details": {{"scheduled_at": "<date and time of the booking/rescheduling request>"}}}}.
 
 Intent rules:
 - booking: the customer clearly asks for, or agrees to, a call, meeting or appointment now. A short "yes" or "ok" right after you offered a call counts.
@@ -42,8 +42,13 @@ Reply rules:
 - For booking_status, answer using the booking facts you are given. If they want to change the time, tell them they can pick a new slot from the booking link. If they say they did not want the booking, apologise briefly and tell them to reply 'cancel' to cancel it.
 - If there is no booking, say so and offer to arrange a call.
 - For booking, set reply to an empty string: the system sends the confirmation itself.
-- Never say yourself that a booking is confirmed or scheduled."""
+- Never say yourself that a booking is confirmed or scheduled.
+Booking  and reschedulling rules:
+- If the customer asks to book or reschedule, you must include the booking_details field in your JSON output. If they do not specify a proper date and time ask for them in the reply and leave the booking details empty if u dont have both the time and date u should get both date and time from user.
+- If the customer asks to cancel, you must set the reply field to an empty string and leave the booking_details field empty. The system will send the cancellation message itself.
+- The timings sent by the user should be ahead of current : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} and in the future. If the user sends a past timing, you must ask them to send a future timing in your reply and leave the booking_details field empty.
 
+"""
 FALLBACK_REPLIES = {
     Stage.NEW: "Hi! Thanks for reaching out. What are you looking for? I'll help you right away.",
     Stage.ENGAGED: "Sorry, I'm having trouble answering right now. Please try again in a moment, or reply 'book' to arrange a call.",
@@ -60,7 +65,9 @@ CANCEL_REPLY = (
 class Reply:
     text: str
     source: str
-
+@dataclass(frozen=True)
+class Booking_Details:
+    scheduled_at: datetime
 
 @dataclass(frozen=True)
 class Analysis:
@@ -69,10 +76,12 @@ class Analysis:
     intent_source: str
     provider: str | None = None
     latency_ms: int | None = None
-    Booking_details: str | None = None
+    booking_details: Booking_Details | None = None
 
 
-
+_INVALID_BOOKING_TIMING_REPLY = (
+    "The timing you provided is in the past. Please provide a future date and time for booking/rescheduling."
+)
 
 _ALLOWED_LLM_INTENTS = {
     Intent.GREETING, Intent.INQUIRY, Intent.BOOKING, Intent.BOOKING_STATUS, Intent.CANCEL, Intent.RESCHEDULE
@@ -114,22 +123,34 @@ def parse_llm_output(raw: str, provider_name: str) -> tuple[Intent, str]:
     if intent not in (Intent.BOOKING, Intent.CANCEL, Intent.RESCHEDULE) and not reply:
         raise LLMBadOutputError("Empty reply for a non-booking intent", provider_name)
     if intent in (Intent.BOOKING, Intent.RESCHEDULE):
-        booking_details = str(data.get("booking_details", "")).strip()
-        if not booking_details:
-            raise LLMBadOutputError("Empty booking_details for a booking/reschedule intent", provider_name)
+        details = data.get("booking_details", {})
+      
+        scheduled_at=datetime.strptime(
+                            details["scheduled_at"],
+                            "%Y-%m-%d %H:%M:%S"
+                        )
+        
+            
+        booking_details = Booking_Details(
+
+            scheduled_at=scheduled_at
+        )
+
+        if not booking_details and not reply:
+            raise LLMBadOutputError("Empty booking_details for a booking/reschedule intent and no reply for it", provider_name)
     return intent, reply , booking_details if intent in (Intent.BOOKING, Intent.RESCHEDULE) else None
 
 
 
-def _booking_confirmation(message: str, booking_link: str,booking_details: str) -> str:
+def _booking_confirmation(message: str, booking_link: str,booking_details: Booking_Details) -> str:
     return (
-        f'Done! Your booking request is confirmed. Noted: "{booking_details}". '
+        f'Done! Your booking request is confirmed. Noted: "{booking_details.scheduled_at}". '
         f"Pick or change your slot here: {booking_link}"
     )
 
-def _booking_reschedule_confirmation(message: str, booking_link: str,booking_details: str) -> str:
+def _booking_reschedule_confirmation(message: str, booking_link: str,booking_details: Booking_Details) -> str:
     return (
-        f'Done! Your rescheduling request is confirmed and your booking details are updated. Noted: "{booking_details}". '
+        f'Done! Your rescheduling request is confirmed and your booking details are updated. Noted: "{booking_details.scheduled_at}". '
         f"Pick or change your slot here: {booking_link}"
     )
 
@@ -152,9 +173,12 @@ async def analyze(provider: LLMProvider, settings: Settings, lead: Lead, message
             timeout=settings.llm_timeout_seconds,
         )
         print(raw)
+        
+
         intent, text, booking_details = parse_llm_output(raw, provider.name)
-        if not booking_details and intent in (Intent.BOOKING, Intent.RESCHEDULE):
-            raise BookingError("Booking details are missing in the model output")
+       
+        if intent in (Intent.BOOKING, Intent.RESCHEDULE) and not booking_details:
+            raise BookingError("Booking details missing for booking/reschedule intent")
     except asyncio.TimeoutError:
         logger.warning("LLM timeout provider=%s after %.1fs", provider.name, settings.llm_timeout_seconds)
     except LLMError as exc:
@@ -191,9 +215,22 @@ def compose_reply(analysis: Analysis, settings: Settings, lead: Lead, new_stage:
     if intent is Intent.CANCEL:
         return Reply(CANCEL_REPLY, "template")
     if intent is Intent.BOOKING:
-        return Reply(_booking_confirmation(message, settings.booking_link, analysis.Booking_details), "template")
+        if not analysis.booking_details:
+            
+            return Reply(analysis.llm_text, "llm")
+            
+        if analysis.booking_details.scheduled_at < datetime.now():
+            return Reply(_INVALID_BOOKING_TIMING_REPLY, "template")
+        
+        return Reply(_booking_confirmation(message, settings.booking_link, analysis.booking_details), "template")
     if intent is Intent.RESCHEDULE:
-        return Reply(_booking_reschedule_confirmation(message, settings.booking_link, analysis.Booking_details), "template")
+        if not analysis.booking_details:
+                    
+                    return Reply(analysis.llm_text, "llm")
+                    
+        if analysis.booking_details.scheduled_at < datetime.now():
+                    return Reply(_INVALID_BOOKING_TIMING_REPLY, "template")
+        return Reply(_booking_reschedule_confirmation(message, settings.booking_link, analysis.booking_details), "template")
     if analysis.llm_text:
         return Reply(analysis.llm_text[:MAX_REPLY_CHARS], "llm")
     if intent is Intent.BOOKING_STATUS:

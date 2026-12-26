@@ -67,3 +67,6 @@ class MessageSendError(BotError):
 
 class BookingError(BotError):
     """Booking details are missing """
+
+class MissingDateTime(BookingError):
+    """Booking details are missing date or time"""
