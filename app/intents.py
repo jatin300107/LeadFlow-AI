@@ -11,6 +11,7 @@ class Intent(str, Enum):
     BOOKING = "booking"
     BOOKING_STATUS = "booking_status"
     NON_TEXT = "non_text"
+    RESCHEDULE ="reschedule"
 
 
 _BOOKING_TOPIC_RE = re.compile(
@@ -21,7 +22,7 @@ _CALL_WORDS = {"call", "callback", "meeting", "demo", "appointment"}
 _ASKING_FOR_IT = {"me", "karo", "kardo", "chahiye", "chahta", "chahti"}
 _QUESTION_WORDS = {
     "can", "could", "what", "how", "why", "when", "where", "does",
-    "is", "are", "will", "would", "should", "which", "who", "kya", "kaise",
+    "is", "are", "will", "would", "Ashould", "which", "who", "kya", "kaise",
 }
 _NEGATIONS = {
     "no", "not", "dont", "don", "didnt", "didn", "wont", "won", "cant", "wouldnt",

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Iterator
-
+from datetime import datetime
 import httpx
 from postgrest.exceptions import APIError
 from supabase import Client, create_client
@@ -24,7 +24,7 @@ class Lead:
     first_message: str
     last_message: str
     last_reply: str | None
-    booking_details: str | None
+    booking_details: datetime | None
 
     @classmethod
     def from_row(cls, row: dict) -> "Lead":
@@ -107,7 +107,7 @@ def update_lead(
     stage: Stage,
     last_message: str,
     last_reply: str,
-    booking_details: str | None = None,
+    booking_details: datetime | None = None,
     clear_booking: bool = False,
 ) -> None:
     payload: dict[str, str | None] = {
@@ -119,7 +119,7 @@ def update_lead(
     if clear_booking:
         payload["booking_details"] = None
     elif booking_details:
-        payload["booking_details"] = booking_details
+        payload["booking_details"] = str(booking_details)
     with _crm_errors("lead update"):
         result = _db().table("leads").update(payload).eq("contact_id", contact_id).execute()
         if not result.data:

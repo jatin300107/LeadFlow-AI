@@ -1,5 +1,5 @@
 create table if not exists leads (
-  id bigint generated always as identity primary key,
+  id uuid primary key default gen_random_uuid(),
   contact_id text not null unique,
   stage text not null default 'New' check (stage in ('New', 'Engaged', 'Booked')),
   first_message text,

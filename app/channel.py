@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -9,6 +10,7 @@ import httpx
 from app.exceptions import InvalidPayloadError, MessageSendError, WebhookValidationError
 
 SEND_TIMEOUT_SECONDS = 10.0
+MAX_TEXT_CHARS = 4096
 _MEDIA_KEYS = (
     "photo", "voice", "audio", "video", "video_note",
     "document", "sticker", "animation", "contact", "location",
@@ -27,6 +29,15 @@ def validate_secret(header_value: str, expected: str) -> None:
     """Telegram echoes the secret we gave setWebhook in X-Telegram-Bot-Api-Secret-Token."""
     if not header_value or not hmac.compare_digest(header_value.encode(), expected.encode()):
         raise WebhookValidationError("Invalid or missing Telegram secret token")
+
+
+def _clean_text(value: str) -> str:
+    """Limit, sanitize, and trim user-provided text."""
+    value = "".join(
+        char for char in value
+        if unicodedata.category(char) != "Cc"
+    )
+    return value[:MAX_TEXT_CHARS].strip()
 
 
 def parse_update(payload: Any) -> IncomingMessage | None:
@@ -56,14 +67,19 @@ def parse_update(payload: Any) -> IncomingMessage | None:
 
     text = message.get("text")
     if isinstance(text, str):
-        message_type = "text"
-        body = text.strip()
-        # Opening the bot sends "/start". Treat it as a plain greeting.
-        if body == "/start" or body.startswith("/start "):
-            body = "Hi"
+        body = _clean_text(text)
+        if body:
+            message_type = "text"
+            # Opening the bot sends "/start". Treat it as a plain greeting.
+            if body == "/start" or body.startswith("/start "):
+                body = "Hi"
+        else:
+            message_type = next((key for key in _MEDIA_KEYS if key in message), "other")
+            caption = message.get("caption")
+            body = _clean_text(caption) if isinstance(caption, str) else ""
     else:
         caption = message.get("caption")
-        body = caption.strip() if isinstance(caption, str) else ""
+        body = _clean_text(caption) if isinstance(caption, str) else ""
         message_type = next((key for key in _MEDIA_KEYS if key in message), "other")
 
     return IncomingMessage(
