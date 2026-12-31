@@ -78,9 +78,7 @@ class GeminiProvider(LLMProvider):
             system_instruction=system,
             max_output_tokens=MAX_OUTPUT_TOKENS,
             temperature=0.4,
-            # Thinking adds latency and can use up the token budget, leaving empty text.
-           
-           
+
             response_mime_type="application/json" if json_output else None,
         )
         last_error: LLMError | None = None
